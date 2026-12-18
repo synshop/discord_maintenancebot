@@ -48,8 +48,16 @@ DATA_DIR = os.getenv("DATA_DIR", "./data")
 DATA_FILE = os.path.join(DATA_DIR, "maintenancebot_data.json")
 
 # Versioning info
-VERSION_FILE = os.path.join(DATA_DIR, "version.json")
-CURRENT_VERSION = "0.0.0"  # Default version if no version file exists
+# The running version is baked into the image at build time (see Dockerfile) and
+# lives next to this script, NOT in DATA_DIR, so it always reflects the code that
+# is actually running, even if the data volume is lost or reused.
+BUILD_VERSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "version.json")
+# Only the "last version we announced" marker is persisted with the bot's data.
+VERSION_STATE_FILE = os.path.join(DATA_DIR, "version_state.json")
+# Older builds kept everything in DATA_DIR/version.json; read it once for migration.
+LEGACY_VERSION_FILE = os.path.join(DATA_DIR, "version.json")
+UNKNOWN_VERSION = "0.0.0"  # Used when no build version info can be found (e.g. local dev)
+CURRENT_VERSION = UNKNOWN_VERSION
 RELEASE_NOTES = ""
 NEW_VERSION_DETECTED = False
 
@@ -225,57 +233,80 @@ def discord_date(dt, format_code="D"):
     return f"<t:{unix_timestamp}:{format_code}>"
 
 # Load version information
-def load_version_info():
-    """Loads version information from the version file."""
-    global CURRENT_VERSION, RELEASE_NOTES, NEW_VERSION_DETECTED
-    
-    if not os.path.exists(VERSION_FILE):
-        logger.warning(f"{VERSION_FILE} not found. Using default version {CURRENT_VERSION}.")
-        # Create the initial version file
-        save_version_info(CURRENT_VERSION, "", False)
-        return
-    
+def _read_json(path):
+    """Returns parsed JSON from path, or None if missing/unreadable."""
+    if not os.path.exists(path):
+        return None
     try:
-        with open(VERSION_FILE, 'r') as f:
-            version_data = json.load(f)
-            
-        stored_version = version_data.get("last_seen_version", "0.0.0")
-        CURRENT_VERSION = version_data.get("current_version", CURRENT_VERSION)
-        RELEASE_NOTES = version_data.get("release_notes", "")
-        
-        # Check if this is a new version
-        NEW_VERSION_DETECTED = CURRENT_VERSION != stored_version
-        
-        if NEW_VERSION_DETECTED:
-            logger.info(f"New version detected! Previous: {stored_version}, Current: {CURRENT_VERSION}")
-        else:
-            logger.info(f"Current version: {CURRENT_VERSION}")
-            
+        with open(path, 'r') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
     except (IOError, json.JSONDecodeError) as e:
-        logger.error(f"Error loading version data: {e}")
-        # Create the file with defaults if there was an error
-        save_version_info(CURRENT_VERSION, "", False)
+        logger.error(f"Error reading {path}: {e}")
+        return None
+
+def get_build_version():
+    """Determines the running version and release notes.
+
+    Order of precedence:
+      1. version.json baked into the image next to this script
+      2. BOT_VERSION environment variable (also set by the Dockerfile)
+      3. UNKNOWN_VERSION
+    """
+    build_data = _read_json(BUILD_VERSION_FILE) or {}
+    version = str(build_data.get("current_version") or "").strip()
+    notes = build_data.get("release_notes") or ""
+    if not isinstance(notes, str):
+        notes = str(notes)
+
+    if not version or version == UNKNOWN_VERSION:
+        env_version = os.getenv("BOT_VERSION", "").strip()
+        if env_version:
+            version = env_version
+
+    if not version:
+        version = UNKNOWN_VERSION
+        logger.warning(f"No build version info found ({BUILD_VERSION_FILE} or BOT_VERSION). "
+                       f"Reporting version {UNKNOWN_VERSION}.")
+    return version, notes
+
+def load_version_info():
+    """Loads the running version and decides whether it should be announced."""
+    global CURRENT_VERSION, RELEASE_NOTES, NEW_VERSION_DETECTED
+
+    CURRENT_VERSION, RELEASE_NOTES = get_build_version()
+
+    state = _read_json(VERSION_STATE_FILE)
+    if state is None:
+        legacy = _read_json(LEGACY_VERSION_FILE)
+        if legacy is not None:
+            # Existing install from an older build: carry over its marker.
+            last_seen = legacy.get("last_seen_version", UNKNOWN_VERSION)
+        else:
+            # Fresh install (or the data volume was recreated): nothing to announce.
+            last_seen = CURRENT_VERSION
+            save_version_info(CURRENT_VERSION)
+    else:
+        last_seen = state.get("last_seen_version", UNKNOWN_VERSION)
+
+    # Never announce an unknown/dev version.
+    NEW_VERSION_DETECTED = CURRENT_VERSION != UNKNOWN_VERSION and CURRENT_VERSION != last_seen
+
+    if NEW_VERSION_DETECTED:
+        logger.info(f"New version detected! Previous: {last_seen}, Current: {CURRENT_VERSION}")
+    else:
+        logger.info(f"Current version: {CURRENT_VERSION}")
 
 # Save version information
-def save_version_info(version, notes, seen=True):
-    """Saves version information to the version file."""
+def save_version_info(last_seen_version):
+    """Persists the last announced version to the data directory."""
     try:
-        version_data = {
-            "current_version": version,
-            "release_notes": notes,
-            "last_seen_version": version if seen else "0.0.0"
-        }
-        
-        # Create directory if it doesn't exist
-        os.makedirs(os.path.dirname(VERSION_FILE), exist_ok=True)
-        
-        with open(VERSION_FILE, 'w') as f:
-            json.dump(version_data, f, indent=4)
-            
-        logger.info(f"Version data saved: {version}")
-        
+        os.makedirs(os.path.dirname(VERSION_STATE_FILE), exist_ok=True)
+        with open(VERSION_STATE_FILE, 'w') as f:
+            json.dump({"last_seen_version": last_seen_version}, f, indent=4)
+        logger.info(f"Version state saved: last seen {last_seen_version}")
     except IOError as e:
-        logger.error(f"Error saving version data: {e}")
+        logger.error(f"Error saving version state: {e}")
 
 # --- Bot Setup ---
 intents = discord.Intents.default()
@@ -382,7 +413,7 @@ class MaintenanceBot(discord.Client):
                     logger.error(f"Failed to send update announcement to {guild.name}: {e}")
         
         # Mark this version as seen
-        save_version_info(CURRENT_VERSION, RELEASE_NOTES, True)
+        save_version_info(CURRENT_VERSION)
         NEW_VERSION_DETECTED = False
 
 # Create bot instance

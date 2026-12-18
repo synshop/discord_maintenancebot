@@ -7,6 +7,8 @@ ARG RELEASE_NOTES=""
 
 #env params
 ENV ANNOUNCEMENT_CHANNEL=general
+# Fallback copy of the version, used if /bot/version.json is missing or unreadable
+ENV BOT_VERSION=$VERSION
 
 # Copy application files
 COPY . /bot
