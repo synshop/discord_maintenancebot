@@ -39,7 +39,7 @@ Before you begin, ensure you have the following:
 2.  **Install Dependencies:**
     Navigate to the bot's directory in your terminal and install the required Python libraries:
     ```bash
-    pip install -U discord.py python-dotenv python-dateutil
+    pip install -U discord.py python-dotenv python-dateutil tzdata
     ```
     *(Alternatively, if a `requirements.txt` file is provided: `pip install -r requirements.txt`)*
 
@@ -65,6 +65,10 @@ Before you begin, ensure you have the following:
 
     # OPTIONAL: What channel should the bot announce its been updated in?
     ANNOUNCEMENT_CHANNEL="general"
+
+    # OPTIONAL: Time zone for dates/times entered in commands like /set_next_due.
+    # Use an IANA name such as "America/New_York" or "UTC". Defaults to "America/Los_Angeles".
+    TIMEZONE="America/Los_Angeles"
 
     # OPTIONAL: Directory for data storage (for Docker/containerized deployments).
     # Defaults to "./data" if not specified.
@@ -130,6 +134,13 @@ Interact with the bot using slash commands in your Discord server channels.
     *   Other parameters are optional and will only update if provided.
     *Example:* `/edit_timer name:WeeklyBackup interval_value:14`
 
+*   **`/set_next_due`**
+    Sets the next due date, and optionally the time, for an existing timer. The date/time is read in the bot's `TIMEZONE` (default `America/Los_Angeles`). If the timer was pending, it goes back to active and its pending reminders are cleared. The next due date after that is calculated from when it's marked `/done`, as usual.
+    *   `name`: The name of the timer (autocomplete available).
+    *   `date`: The new due date, as `YYYY-MM-DD`.
+    *   `time`: Optional. 24-hour `HH:MM`; defaults to `00:00`. Reminders are sent at the first timer check after this time.
+    *Example:* `/set_next_due name:WeeklyBackup date:2027-01-15 time:09:00`
+
 *   **`/delete_timer`**
     Permanently deletes a timer.
     *Requires `Manage Server` permission for the user.*
@@ -155,6 +166,7 @@ Interact with the bot using slash commands in your Discord server channels.
 *   **Do not manually edit this file unless you know what you are doing, as corruption could lead to data loss.**
 *   It's recommended to occasionally back up this file.
 *   If upgrading from an older version, the bot will automatically migrate the old data format to the new per-server settings format.
+*   Timestamps saved by older versions without a time zone are treated as UTC and rewritten with one the next time the bot starts.
 
 ## Permissions
 

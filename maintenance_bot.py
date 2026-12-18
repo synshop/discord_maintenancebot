@@ -5,6 +5,7 @@ import json
 import os
 import os.path
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dateutil.relativedelta import relativedelta
 import asyncio
 import logging
@@ -47,6 +48,15 @@ except ValueError:
 DATA_DIR = os.getenv("DATA_DIR", "./data")
 DATA_FILE = os.path.join(DATA_DIR, "maintenancebot_data.json")
 
+# Time zone used to interpret dates/times typed into commands such as /set_next_due.
+# Use an IANA name, e.g. "America/New_York" or "UTC". Defaults to America/Los_Angeles.
+DEFAULT_TIMEZONE = "America/Los_Angeles"
+try:
+    BOT_TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", DEFAULT_TIMEZONE))
+except (ZoneInfoNotFoundError, ValueError):
+    logging.warning(f"Invalid TIMEZONE '{os.getenv('TIMEZONE')}'. Using default: {DEFAULT_TIMEZONE}")
+    BOT_TIMEZONE = ZoneInfo(DEFAULT_TIMEZONE)
+
 # Versioning info
 # The running version is baked into the image at build time (see Dockerfile) and
 # lives next to this script, NOT in DATA_DIR, so it always reflects the code that
@@ -83,6 +93,9 @@ if not BOT_TOKEN:
 # Structure: {guild_id: {"timers": {...}, "settings": {"reminder_repeat_days": int}}}
 timers = {}
 
+# Number of timezone-naive timestamps converted to UTC during the last load_data()
+naive_datetimes_migrated = 0
+
 # --- Helper Functions ---
 def save_data():
     """Saves the current state of timers and per-guild settings to the JSON file."""
@@ -113,7 +126,8 @@ def save_data():
 
 def load_data():
     """Loads timers and per-guild settings from the JSON file."""
-    global timers
+    global timers, naive_datetimes_migrated
+    naive_datetimes_migrated = 0
     if not os.path.exists(DATA_FILE):
         timers = {}
         logger.warning(f"{DATA_FILE} not found. Will use default settings from .env/code.")
@@ -139,13 +153,13 @@ def load_data():
                         deserialized_timer = timer_data.copy()
                         if deserialized_timer.get("next_due"):
                             try:
-                                deserialized_timer["next_due"] = datetime.fromisoformat(deserialized_timer["next_due"])
+                                deserialized_timer["next_due"] = parse_stored_datetime(deserialized_timer["next_due"])
                             except (ValueError, TypeError):
                                 logger.warning(f"Could not parse next_due for timer '{name}' in guild {guild_id}. Setting to None.")
                                 deserialized_timer["next_due"] = None
                         if deserialized_timer.get("last_reminded"):
                             try:
-                                deserialized_timer["last_reminded"] = datetime.fromisoformat(deserialized_timer["last_reminded"])
+                                deserialized_timer["last_reminded"] = parse_stored_datetime(deserialized_timer["last_reminded"])
                             except (ValueError, TypeError):
                                 logger.warning(f"Could not parse last_reminded for timer '{name}' in guild {guild_id}. Setting to None.")
                                 deserialized_timer["last_reminded"] = None
@@ -168,13 +182,13 @@ def load_data():
                         deserialized_timer = timer_data.copy()
                         if deserialized_timer.get("next_due"):
                             try:
-                                deserialized_timer["next_due"] = datetime.fromisoformat(deserialized_timer["next_due"])
+                                deserialized_timer["next_due"] = parse_stored_datetime(deserialized_timer["next_due"])
                             except (ValueError, TypeError):
                                 logger.warning(f"Could not parse next_due for timer '{name}' in guild {guild_id}. Setting to None.")
                                 deserialized_timer["next_due"] = None
                         if deserialized_timer.get("last_reminded"):
                             try:
-                                deserialized_timer["last_reminded"] = datetime.fromisoformat(deserialized_timer["last_reminded"])
+                                deserialized_timer["last_reminded"] = parse_stored_datetime(deserialized_timer["last_reminded"])
                             except (ValueError, TypeError):
                                 logger.warning(f"Could not parse last_reminded for timer '{name}' in guild {guild_id}. Setting to None.")
                                 deserialized_timer["last_reminded"] = None
@@ -184,12 +198,30 @@ def load_data():
                     continue
 
         logger.info(f"Data loaded successfully from {DATA_FILE}")
+
+        # Persist any timestamps that were upgraded to timezone-aware UTC
+        if naive_datetimes_migrated:
+            logger.info(f"Converted {naive_datetimes_migrated} timestamp(s) from older data to UTC. Saving.")
+            save_data()
     except (IOError, json.JSONDecodeError) as e:
         logger.error(f"Error loading data from {DATA_FILE}: {e}. Using defaults.")
         timers = {}
     except Exception as e:
         logger.error(f"Unexpected error during data deserialization: {e}")
         timers = {}
+
+def parse_stored_datetime(value):
+    """Parses an ISO timestamp from the data file as a timezone-aware UTC datetime.
+
+    Data saved by older versions used naive datetime.utcnow() values; treat those as UTC
+    so they can be compared with the timezone-aware datetimes used everywhere else.
+    """
+    global naive_datetimes_migrated
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+        naive_datetimes_migrated += 1
+    return dt
 
 def calculate_next_due(interval_value, interval_unit, start_time=None):
     if start_time is None:
@@ -876,6 +908,63 @@ async def edit_timer(interaction: discord.Interaction, name: str, interval_value
         await interaction.response.send_message("❌ An unexpected error occurred.", ephemeral=True)
         logger.error(f"Error editing timer '{name}' in guild {guild_id}: {e}", exc_info=True)
 
+@bot.tree.command(name="set_next_due", description="Sets the next due date (and optionally time) for an existing timer")
+@app_commands.describe(
+    name="The name of the timer to change",
+    date="The new due date, as YYYY-MM-DD (e.g. 2027-01-15)",
+    time="Optional time of day, as 24-hour HH:MM (defaults to 00:00)"
+)
+@app_commands.autocomplete(name=timer_name_autocomplete)
+async def set_next_due(interaction: discord.Interaction, name: str, date: str, time: str = None):
+    """Overrides the next due date/time of an existing maintenance timer."""
+    if not interaction.guild:
+        await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
+        return
+
+    guild_id = interaction.guild.id
+
+    if guild_id not in timers or name not in timers[guild_id].get("timers", {}):
+        await interaction.response.send_message(f"❌ Error: Timer '{name}' not found.", ephemeral=True)
+        return
+
+    tz_name = str(BOT_TIMEZONE)
+    try:
+        local_dt = datetime.strptime(f"{date.strip()} {(time or '00:00').strip()}", "%Y-%m-%d %H:%M")
+    except ValueError:
+        await interaction.response.send_message(
+            "❌ Error: Use `YYYY-MM-DD` for the date and 24-hour `HH:MM` for the time "
+            "(e.g. `date:2027-01-15 time:09:30`).",
+            ephemeral=True
+        )
+        return
+
+    # Interpret the input in the bot's configured time zone, store as UTC
+    next_due_time = local_dt.replace(tzinfo=BOT_TIMEZONE).astimezone(timezone.utc)
+
+    try:
+        timer_data = timers[guild_id]["timers"][name]
+        was_pending = timer_data.get("is_pending", False)
+
+        timer_data["next_due"] = next_due_time
+        # A new due date starts a fresh cycle: clear any pending reminder state
+        timer_data["is_pending"] = False
+        timer_data["last_reminded"] = None
+        save_data()
+
+        message = (f"✅ Timer '{name}' is now due {discord_date(next_due_time, 'F')} "
+                   f"({discord_date(next_due_time, 'R')}).\n"
+                   f"-# Entered as {local_dt.strftime('%Y-%m-%d %H:%M')} {tz_name}.")
+        if was_pending:
+            message += "\nIt was pending; pending reminders have been cleared."
+        if next_due_time <= datetime.now(timezone.utc):
+            message += "\n⚠️ That time is in the past, so the reminder will be sent at the next timer check."
+
+        await interaction.response.send_message(message)
+        logger.info(f"Timer '{name}' next due set to {next_due_time.isoformat()} in guild {guild_id} by {interaction.user.name}.")
+    except Exception as e:
+        await interaction.response.send_message("❌ An unexpected error occurred.", ephemeral=True)
+        logger.error(f"Error setting next due for timer '{name}' in guild {guild_id}: {e}", exc_info=True)
+
 @bot.tree.command(name="help", description="Shows available commands and how to use them")
 async def help_command(interaction: discord.Interaction):
     """Displays help information about all available timer commands."""
@@ -892,6 +981,7 @@ async def help_command(interaction: discord.Interaction):
         value=(
             "**`/create_timer`** - Create a new maintenance timer\n"
             "**`/edit_timer`** - Edit an existing timer's properties\n"
+            "**`/set_next_due`** - Set a timer's next due date/time\n"
             "**`/delete_timer`** - Delete a timer permanently (requires 'Manage Server')\n"
             "**`/done`** - Mark a timer as completed for this cycle\n"
         ),
@@ -924,7 +1014,8 @@ async def help_command(interaction: discord.Interaction):
         value=(
             "1. Create a timer: `/create_timer name:server-backup interval_value:7 interval_unit:Days owner:@Admin description:Backup the server`\n"
             "2. Edit a timer: `/edit_timer name:server-backup interval_value:14 owner:@NewAdmin`\n"
-            "3. Mark as done: `/done name:server-backup`\n"
+            "3. Change the due date: `/set_next_due name:server-backup date:2027-01-15 time:09:00`\n"
+            "4. Mark as done: `/done name:server-backup`\n"
         ),
         inline=False
     )
