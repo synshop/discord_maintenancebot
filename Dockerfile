@@ -1,24 +1,25 @@
 FROM python:3.12-slim-bookworm
 WORKDIR /bot
 
-# Add build arguments for version information
-ARG VERSION="0.0.0"
+# Version information.
+# Leave VERSION empty to use the latest published GitHub release of GITHUB_REPO,
+# or pass one explicitly: docker build --build-arg VERSION=2.3.0 .
+# Leave RELEASE_NOTES empty to use the notes from the matching GitHub release.
+ARG VERSION=""
 ARG RELEASE_NOTES=""
+ARG GITHUB_REPO="synshop/discord_maintenanceBot"
 
 #env params
 ENV ANNOUNCEMENT_CHANNEL=general
-# Fallback copy of the version, used if /bot/version.json is missing or unreadable
-ENV BOT_VERSION=$VERSION
+
+# Install dependencies first so this layer is cached between code changes
+COPY requirements.txt /bot/requirements.txt
+RUN python -m pip install -r requirements.txt
 
 # Copy application files
 COPY . /bot
 
-# Create version file from build arguments with proper JSON escaping
-RUN echo "{\"current_version\": \"$VERSION\", \"release_notes\": $RELEASE_NOTES}" > /bot/version.json && \
-    # Verify the JSON is valid
-    python -c "import json; json.load(open('/bot/version.json'))" || \
-    # If invalid, create a safe fallback version
-    (echo "{\"current_version\": \"$VERSION\", \"release_notes\": \"Release notes could not be parsed\"}" > /bot/version.json)
+# Create /bot/version.json (looks up the GitHub release when VERSION isn't given)
+RUN python /bot/tools/write_version_file.py
 
-RUN python -m pip install -r requirements.txt
 ENTRYPOINT ["python", "maintenance_bot.py"]

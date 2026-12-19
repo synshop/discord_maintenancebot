@@ -104,6 +104,15 @@ Before you begin, ensure you have the following:
 4.  The bot should log into Discord and print confirmation messages in your terminal. If you see errors, check your `.env` file (especially the token) and ensure you've installed the prerequisites.
 5. It is suggested to add the bot to a dedicated discord channel, and perform commands and monitor it's announcements there.
 
+### Running with Docker
+
+*   **Prebuilt image:** every published release is built and pushed to `ghcr.io/synshop/discord_maintenancebot` (tags `latest` and the version number). See `compose.yml.example`.
+*   **Building from source:** see `compose.yml.buildexample`, or run `docker build .` in a clone. The version shown by `/version` is set at build time:
+    *   By default, the build looks up the latest published release on GitHub and uses its version number and release notes.
+    *   To use a specific version, pass it in: `docker build --build-arg VERSION=2.3.0 .` (or `docker compose build --build-arg VERSION=2.3.0`). The notes for that release are still fetched from GitHub unless you also pass `--build-arg RELEASE_NOTES="..."`.
+    *   If GitHub can't be reached during the build, the version falls back to the one you passed, or `0.0.0`.
+    *   The version describes the latest release, not necessarily the exact commit you built. If you build unreleased code, pass a version to make that clear.
+
 ## Usage / Commands
 
 Interact with the bot using slash commands in your Discord server channels.

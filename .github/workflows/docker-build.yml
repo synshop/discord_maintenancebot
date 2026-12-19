@@ -31,32 +31,15 @@ jobs:
           VERSION=${VERSION#v}
           echo "VERSION=$VERSION" >> $GITHUB_ENV
       
-      - name: Get release notes
-        if: github.event_name == 'release'
-        id: release_notes
-        uses: actions/github-script@v6
-        with:
-          script: |
-            const release = await github.rest.repos.getRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: context.payload.release.id
-            });
-            const releaseNotes = release.data.body || "No release notes provided";
-            // Properly JSON-encode the notes and avoid control characters
-            const safeNotes = JSON.stringify(releaseNotes)
-              .replace(/\r/g, '')
-              .replace(/\n/g, '\\n');
-            core.setOutput('notes', safeNotes);
-      
       - name: Build and push Docker image
         uses: docker/build-push-action@v4
         with:
           context: .
           push: true
+          # Release notes are fetched from GitHub by the Dockerfile for this version
           build-args: |
             VERSION=${{ env.VERSION }}
-            RELEASE_NOTES=${{ toJSON(steps.release_notes.outputs.notes) }}
+            GITHUB_REPO=${{ github.repository }}
           tags: |
             ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}:latest
             ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}:${{ env.VERSION }}

@@ -282,7 +282,7 @@ def get_build_version():
 
     Order of precedence:
       1. version.json baked into the image next to this script
-      2. BOT_VERSION environment variable (also set by the Dockerfile)
+      2. BOT_VERSION environment variable (optional runtime override)
       3. UNKNOWN_VERSION
     """
     build_data = _read_json(BUILD_VERSION_FILE) or {}
@@ -300,6 +300,10 @@ def get_build_version():
         version = UNKNOWN_VERSION
         logger.warning(f"No build version info found ({BUILD_VERSION_FILE} or BOT_VERSION). "
                        f"Reporting version {UNKNOWN_VERSION}.")
+
+    # Discord embed field values are limited to 1024 characters
+    if len(notes) > 1024:
+        notes = notes[:1020].rstrip() + " …"
     return version, notes
 
 def load_version_info():
